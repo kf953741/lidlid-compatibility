@@ -122,6 +122,15 @@ final class ServiceEndpoint: NSObject, LidLidSleepServiceProtocol {
             try self.controller.pauseAndRestore(now: now(), duration: 30)
         }
     }
+    func resetSystemSleep(reply: @escaping (Bool, String?) -> Void) {
+        perform(reply) {
+            guard !self.checkDisconnected(), consoleUser(self.uid) else {
+                throw ServiceFailure("兼容服务需要当前登录用户操作")
+            }
+            try self.controller.resetSystemSleep(now: now())
+            logger.notice("System sleep setting reset to default by console user")
+        }
+    }
     func disconnected() {
         markDisconnected()
         mirror.beginMutation()

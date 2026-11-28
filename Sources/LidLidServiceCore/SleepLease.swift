@@ -98,6 +98,19 @@ public final class SleepLease {
         guard owner == id || owner == nil else { return }
         try recover()
     }
+    /// User-initiated one-click reset of an external or leftover system-wide
+    /// `SleepDisabled = 1` override back to macOS's default (`0`). Refuses
+    /// while another LidLid session owns the lease or during removal pause.
+    public func resetSystemSleep(now: TimeInterval) throws {
+        guard !isPaused(at: now) else { throw ServiceFailure("兼容组件正在移除，请重新安装后再试") }
+        guard owner == nil else { throw ServiceFailure("另一个盖盖会话正在运行") }
+        try restore()
+        guard try power.read() else { return }
+        try power.write(disabled: false)
+        guard try !power.read() else {
+            throw ServiceFailure("系统睡眠仍被其他程序锁定，请先关闭其他防睡眠软件")
+        }
+    }
     public func tick(now: TimeInterval, lidClosed: Bool?, safe: Bool) throws {
         if let until = pausedUntil, now.isFinite, now >= until {
             pausedUntil = nil

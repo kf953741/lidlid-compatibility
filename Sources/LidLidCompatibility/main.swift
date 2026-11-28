@@ -57,6 +57,7 @@ private struct ComponentProminentButtonStyle: ButtonStyle {
 final class ComponentModel: ObservableObject {
     @Published var busy = false
     @Published var ready = false
+    @Published var active = false
     @Published var state = SMAppService.Status.notRegistered
     @Published var message = ""
     @Published var sleepCurrentlyDisabled = false
@@ -76,6 +77,7 @@ final class ComponentModel: ObservableObject {
     var installed: Bool { state == .enabled || state == .requiresApproval }
     var needsPolling: Bool { state == .requiresApproval || (state == .enabled && !ready) }
     var showEmergencyRecovery: Bool { !ready && sleepCurrentlyDisabled }
+    var showOneClickSleepReset: Bool { ready && !active && sleepCurrentlyDisabled }
     var versionLabel: String {
         let short = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? ""
         return short.isEmpty ? "" : "v\(short)"
@@ -85,6 +87,7 @@ final class ComponentModel: ObservableObject {
         sleepCurrentlyDisabled = (try? PowerDriver().bool("SleepDisabled")) == true
         if state != .enabled {
             ready = false
+            active = false
             return
         }
         client.status { [weak self] result in
@@ -92,10 +95,29 @@ final class ComponentModel: ObservableObject {
             self.sleepCurrentlyDisabled = (try? PowerDriver().bool("SleepDisabled")) == true
             switch result {
             case .success(let status):
+                self.active = status.active
                 self.ready = !status.recoveryPending
                 self.message = status.recoveryPending ? "兼容组件正在恢复睡眠，请保持开盖" : "兼容组件已就绪"
             case .failure(let error):
+                self.active = false
                 self.ready = false
+                self.message = error.localizedDescription
+            }
+        }
+    }
+    func resetSystemSleep() {
+        guard !busy, showOneClickSleepReset else { return }
+        busy = true
+        message = "正在恢复系统默认睡眠…"
+        client.resetSystemSleep { [weak self] result in
+            guard let self else { return }
+            self.busy = false
+            self.state = self.service.status
+            self.sleepCurrentlyDisabled = (try? PowerDriver().bool("SleepDisabled")) == true
+            switch result {
+            case .success:
+                self.message = "已恢复系统默认睡眠"
+            case .failure(let error):
                 self.message = error.localizedDescription
             }
         }
@@ -257,7 +279,18 @@ struct CompatibilityApp: App {
                             .textSelection(.enabled)
                             .fixedSize(horizontal: false, vertical: true)
                     }
-                    if model.showEmergencyRecovery {
+                    if model.showOneClickSleepReset {
+                        Divider().opacity(0.4)
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text(model.text("系统睡眠当前处于禁用状态，且盖盖未在运行。可能是其他软件或历史残留设置导致的，可一键恢复默认睡眠："))
+                                .font(.footnote)
+                                .foregroundStyle(.orange)
+                                .fixedSize(horizontal: false, vertical: true)
+                            Button(model.text("一键恢复默认睡眠")) { model.resetSystemSleep() }
+                                .buttonStyle(ComponentProminentButtonStyle())
+                                .disabled(model.busy)
+                        }
+                    } else if model.showEmergencyRecovery {
                         Divider().opacity(0.4)
                         VStack(alignment: .leading, spacing: 6) {
                             Text(model.text("系统睡眠当前处于禁用状态，且无法连接兼容服务。可在终端运行恢复命令还原默认睡眠："))

@@ -24,4 +24,5 @@ public enum CompatibilityService {
     func renewSession(reply: @escaping (Bool, String?) -> Void)
     func endSession(reply: @escaping (Bool, String?) -> Void)
     func prepareForRemoval(reply: @escaping (Bool, String?) -> Void)
+    func resetSystemSleep(reply: @escaping (Bool, String?) -> Void)
 }

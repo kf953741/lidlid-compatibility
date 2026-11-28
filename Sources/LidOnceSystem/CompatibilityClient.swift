@@ -39,6 +39,29 @@ public final class CompatibilityClient {
     public func prepareForRemoval(_ reply: @escaping (Result<Void, Error>) -> Void) {
         command(timeoutSeconds: 10, reply: reply) { $0.prepareForRemoval(reply: $1) }
     }
+    public func resetSystemSleep(_ reply: @escaping (Result<Void, Error>) -> Void) {
+        command(timeoutSeconds: 10, reply: { [weak self] result in
+            switch result {
+            case .success:
+                reply(.success(()))
+            case .failure(let error):
+                // Older compatibility daemons (v1.0.2 and earlier) return an XPC
+                // transport error when invoked with the newer resetSystemSleep selector.
+                // Probe status once to distinguish an outdated daemon from a missing one.
+                if error.localizedDescription == "请先安装并授权盖盖兼容组件", let self {
+                    self.status { probe in
+                        if case .success = probe {
+                            reply(.failure(PowerError(text: "请更新盖盖兼容组件以使用一键修复")))
+                        } else {
+                            reply(.failure(error))
+                        }
+                    }
+                } else {
+                    reply(.failure(error))
+                }
+            }
+        }) { $0.resetSystemSleep(reply: $1) }
+    }
     private func command(timeoutSeconds: TimeInterval,
                          reply: @escaping (Result<Void, Error>) -> Void,
                          operation: @escaping (LidLidSleepServiceProtocol, @escaping (Bool, String?) -> Void) -> Void) {

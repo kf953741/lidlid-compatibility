@@ -8,6 +8,7 @@ private final class StubEndpoint: NSObject, LidLidSleepServiceProtocol {
     func renewSession(reply: @escaping (Bool, String?) -> Void) { reply(true, nil) }
     func endSession(reply: @escaping (Bool, String?) -> Void) { reply(true, nil) }
     func prepareForRemoval(reply: @escaping (Bool, String?) -> Void) { reply(false, "test refusal") }
+    func resetSystemSleep(reply: @escaping (Bool, String?) -> Void) { reply(true, nil) }
 }
 private final class StubListener: NSObject, NSXPCListenerDelegate {
     func listener(_ listener: NSXPCListener, shouldAcceptNewConnection connection: NSXPCConnection) -> Bool {
@@ -39,7 +40,10 @@ final class ProtocolTests: XCTestCase {
                     proxy.endSession { success, _ in
                         XCTAssertTrue(success)
                         proxy.prepareForRemoval { success, message in
-                            XCTAssertFalse(success); XCTAssertEqual(message, "test refusal"); completed.fulfill()
+                            XCTAssertFalse(success); XCTAssertEqual(message, "test refusal")
+                            proxy.resetSystemSleep { resetOK, resetErr in
+                                XCTAssertTrue(resetOK); XCTAssertNil(resetErr); completed.fulfill()
+                            }
                         }
                     }
                 }

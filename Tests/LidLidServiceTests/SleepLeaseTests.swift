@@ -213,4 +213,50 @@ final class SleepLeaseTests: XCTestCase {
         try service.begin(owner: UUID(), minutes: 0, now: 8, lidClosed: false)
         XCTAssertTrue(service.active)
     }
+
+    func testResetSystemSleepClearsPreexistingOverrideAndAllowsBegin() throws {
+        let (service, power, journal) = fixture()
+        power.value = true
+        XCTAssertThrowsError(try service.begin(owner: UUID(), minutes: 0, now: 0, lidClosed: false))
+        try service.resetSystemSleep(now: 1)
+        XCTAssertFalse(power.value)
+        XCTAssertNil(journal.value)
+        let owner = UUID()
+        try service.begin(owner: owner, minutes: 0, now: 2, lidClosed: false)
+        XCTAssertTrue(service.active)
+        XCTAssertTrue(power.value)
+        XCTAssertEqual(journal.value?.originalDisabled, false)
+        try service.end(owner: owner)
+        XCTAssertFalse(power.value)
+        XCTAssertNil(journal.value)
+    }
+
+    func testResetSystemSleepIsNoOpWhenAlreadyNormal() throws {
+        let (service, power, _) = fixture()
+        power.value = false
+        try service.resetSystemSleep(now: 1)
+        XCTAssertEqual(power.writes, [])
+        XCTAssertFalse(power.value)
+    }
+
+    func testResetSystemSleepRefusesDuringActiveSessionOrRemovalPause() throws {
+        let (service, power, _) = fixture()
+        let owner = UUID()
+        try service.begin(owner: owner, minutes: 0, now: 0, lidClosed: false)
+        XCTAssertThrowsError(try service.resetSystemSleep(now: 1))
+        XCTAssertTrue(service.active)
+        XCTAssertTrue(power.value)
+        try service.pauseAndRestore(now: 2, duration: 30)
+        power.value = true
+        XCTAssertThrowsError(try service.resetSystemSleep(now: 10))
+        XCTAssertTrue(power.value)
+    }
+
+    func testResetSystemSleepReportsFailureWhenExternalAppReLocks() {
+        let (service, power, _) = fixture()
+        power.value = true
+        power.ignoreWrites = true
+        XCTAssertThrowsError(try service.resetSystemSleep(now: 1))
+        XCTAssertTrue(power.value)
+    }
 }
