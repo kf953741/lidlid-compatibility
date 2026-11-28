@@ -83,31 +83,32 @@ public func conflictingApp() -> Bool {
 /// Read-only list of common third-party keep-awake / battery utilities that can
 /// hold macOS's global `SleepDisabled` flag. Never terminates external apps.
 public func detectedSleepControlApps() -> [String] {
-    let known: [(bundleID: String, label: String)] = [
-        ("com.if.Amphetamine", "Amphetamine"),
-        ("com.apphousekitchen.aldente-pro", "AlDente"),
-        ("com.apphousekitchen.aldente-free", "AlDente"),
-        ("com.davidwernhart.AlDente", "AlDente"),
-        ("com.rathonyi.clamshell", "Clamshell"),
-        ("info.marcel-dierkes.KeepingYouAwake", "KeepingYouAwake"),
-        ("com.sindresorhus.Lungo", "Lungo"),
-        ("com.sindresorhus.Lungo-setapp", "Lungo"),
-        ("com.lightheadsw.caffeine", "Caffeine"),
-        ("com.intelliscapesolutions.caffeine", "Caffeine"),
-        ("com.semaja2.InsomniaX", "InsomniaX"),
-        ("com.protech.NoSleep", "NoSleep"),
-        ("co.actuallymentor.battery", "Battery"),
-        ("com.actuallymentor.battery", "Battery"),
-        ("software.micropixels.BatFi", "BatFi")
+    let known: [String: String] = [
+        "com.if.Amphetamine": "Amphetamine",
+        "com.apphousekitchen.aldente-pro": "AlDente",
+        "com.apphousekitchen.aldente-free": "AlDente",
+        "com.davidwernhart.AlDente": "AlDente",
+        "com.rathonyi.clamshell": "Clamshell",
+        "info.marcel-dierkes.KeepingYouAwake": "KeepingYouAwake",
+        "com.sindresorhus.Lungo": "Lungo",
+        "com.sindresorhus.Lungo-setapp": "Lungo",
+        "com.lightheadsw.caffeine": "Caffeine",
+        "com.intelliscapesolutions.caffeine": "Caffeine",
+        "com.semaja2.InsomniaX": "InsomniaX",
+        "com.protech.NoSleep": "NoSleep",
+        "co.actuallymentor.battery": "Battery",
+        "com.actuallymentor.battery": "Battery",
+        "software.micropixels.BatFi": "BatFi"
     ]
     var seen = Set<String>()
     var labels: [String] = []
-    for entry in known where !NSRunningApplication.runningApplications(withBundleIdentifier: entry.bundleID).isEmpty {
-        if seen.insert(entry.label).inserted {
-            labels.append(entry.label)
+    for app in NSWorkspace.shared.runningApplications {
+        guard let id = app.bundleIdentifier, let label = known[id] else { continue }
+        if seen.insert(label).inserted {
+            labels.append(label)
         }
     }
-    return labels
+    return labels.sorted()
 }
 
 public func thermalLabel() -> String {

@@ -68,6 +68,7 @@ final class ComponentModel: ObservableObject {
         didSet { UserDefaults.standard.set(language.rawValue, forKey: "compatibilityLanguage") }
     }
     private let client = CompatibilityClient()
+    private var refreshing = false
     private var service: SMAppService { .daemon(plistName: CompatibilityService.plist) }
     var text: AppText { AppText(language: language) }
     var inApplications: Bool {
@@ -90,8 +91,11 @@ final class ComponentModel: ObservableObject {
             active = false
             return
         }
+        guard !refreshing else { return }
+        refreshing = true
         client.status { [weak self] result in
             guard let self else { return }
+            self.refreshing = false
             self.sleepCurrentlyDisabled = (try? PowerDriver().bool("SleepDisabled")) == true
             switch result {
             case .success(let status):
@@ -133,17 +137,27 @@ final class ComponentModel: ObservableObject {
         refresh()
     }
     private static func readPersistedSleepDisabled() -> Bool? {
-        let task = Process(), pipe = Pipe()
+        let task = Process(), pipe = Pipe(), done = DispatchSemaphore(value: 0), readDone = DispatchSemaphore(value: 0)
         task.executableURL = URL(fileURLWithPath: "/usr/bin/pmset")
         task.arguments = ["-g"]
         task.environment = ["PATH": "/usr/bin:/bin", "LC_ALL": "C", "LANG": "C"]
         task.standardOutput = pipe
         task.standardError = FileHandle.nullDevice
+        var data = Data()
+        task.terminationHandler = { _ in done.signal() }
         do { try task.run() } catch { return nil }
         try? pipe.fileHandleForWriting.close()
-        let data = pipe.fileHandleForReading.readDataToEndOfFile()
-        task.waitUntilExit()
-        guard task.terminationStatus == 0 else { return nil }
+        DispatchQueue.global(qos: .utility).async {
+            data = pipe.fileHandleForReading.readDataToEndOfFile()
+            readDone.signal()
+        }
+        guard done.wait(timeout: .now() + 2.5) == .success else {
+            kill(task.processIdentifier, SIGKILL)
+            _ = done.wait(timeout: .now() + 0.5)
+            _ = readDone.wait(timeout: .now() + 0.5)
+            return nil
+        }
+        guard readDone.wait(timeout: .now() + 0.5) == .success, task.terminationStatus == 0 else { return nil }
         let output = String(decoding: data, as: UTF8.self)
         let lines = output.split(whereSeparator: \.isNewline)
         let hasHeader = lines.contains {
@@ -166,19 +180,28 @@ final class ComponentModel: ObservableObject {
         guard let driver = try? PowerDriver() else { return false }
         return (driver.bool("SleepDisabled") ?? false) == false
     }
+    private static func confirmSleepNotDisabledAsync(_ completion: @escaping (Bool) -> Void) {
+        DispatchQueue.global(qos: .userInitiated).async {
+            let clean = confirmSleepNotDisabled()
+            DispatchQueue.main.async { completion(clean) }
+        }
+    }
     func remove() {
         busy = true
         if state == .requiresApproval {
-            guard Self.confirmSleepNotDisabled() else {
-                sleepCurrentlyDisabled = true
-                message = "系统睡眠当前处于禁用状态，且无法连接兼容服务。可在终端运行恢复命令还原默认睡眠："
-                busy = false
-                return
-            }
-            Task { @MainActor in
-                do { try await self.service.unregister(); self.message = "已取消兼容服务注册" }
-                catch { self.message = error.localizedDescription }
-                self.busy = false; self.refresh()
+            Self.confirmSleepNotDisabledAsync { [weak self] confirmedClean in
+                guard let self else { return }
+                guard confirmedClean else {
+                    self.sleepCurrentlyDisabled = true
+                    self.message = "系统睡眠当前处于禁用状态，且无法连接兼容服务。可在终端运行恢复命令还原默认睡眠："
+                    self.busy = false
+                    return
+                }
+                Task { @MainActor in
+                    do { try await self.service.unregister(); self.message = "已取消兼容服务注册" }
+                    catch { self.message = error.localizedDescription }
+                    self.busy = false; self.refresh()
+                }
             }
             return
         }
@@ -191,17 +214,19 @@ final class ComponentModel: ObservableObject {
             switch result {
             case .failure(let error):
                 let unavailable = error.localizedDescription == "请先安装并授权盖盖兼容组件"
-                let confirmedClean = Self.confirmSleepNotDisabled()
-                self.sleepCurrentlyDisabled = !confirmedClean
-                if unavailable && confirmedClean {
-                    Task { @MainActor in
-                        do { try await self.service.unregister(); self.message = "睡眠已恢复，可以移除兼容组件" }
-                        catch { self.message = error.localizedDescription }
-                        self.busy = false; self.refresh()
+                Self.confirmSleepNotDisabledAsync { [weak self] confirmedClean in
+                    guard let self else { return }
+                    self.sleepCurrentlyDisabled = !confirmedClean
+                    if unavailable && confirmedClean {
+                        Task { @MainActor in
+                            do { try await self.service.unregister(); self.message = "睡眠已恢复，可以移除兼容组件" }
+                            catch { self.message = error.localizedDescription }
+                            self.busy = false; self.refresh()
+                        }
+                    } else {
+                        self.message = error.localizedDescription
+                        self.busy = false
                     }
-                } else {
-                    self.message = error.localizedDescription
-                    self.busy = false
                 }
             case .success:
                 Task { @MainActor in
@@ -225,7 +250,6 @@ final class ComponentModel: ObservableObject {
 @main
 struct CompatibilityApp: App {
     @StateObject private var model = ComponentModel()
-    private let pollTimer = Timer.publish(every: 2, on: .main, in: .common).autoconnect()
     var body: some Scene {
         WindowGroup("LidLid Compatibility") {
             VStack(alignment: .leading, spacing: 18) {
@@ -358,8 +382,13 @@ struct CompatibilityApp: App {
             .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
                 model.refresh()
             }
-            .onReceive(pollTimer) { _ in
-                if !model.busy && model.needsPolling { model.refresh() }
+            .task(id: model.needsPolling) {
+                guard model.needsPolling else { return }
+                while !Task.isCancelled {
+                    try? await Task.sleep(for: .seconds(2))
+                    guard !Task.isCancelled else { break }
+                    if !model.busy && model.needsPolling { model.refresh() }
+                }
             }
         }
         .windowResizability(.contentSize)

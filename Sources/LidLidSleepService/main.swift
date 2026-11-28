@@ -62,15 +62,17 @@ final class ServiceEndpoint: NSObject, LidLidSleepServiceProtocol {
     let controller: SleepLease
     let power: PowerDriver
     let mirror: ServiceStateMirror
+    let syncWatchdog: () -> Void
     private let stateLock = NSLock()
     private var isDisconnected = false
 
-    init(uid: uid_t, clientIdentifier: String, controller: SleepLease, power: PowerDriver, mirror: ServiceStateMirror) {
+    init(uid: uid_t, clientIdentifier: String, controller: SleepLease, power: PowerDriver, mirror: ServiceStateMirror, syncWatchdog: @escaping () -> Void) {
         self.uid = uid
         self.clientIdentifier = clientIdentifier
         self.controller = controller
         self.power = power
         self.mirror = mirror
+        self.syncWatchdog = syncWatchdog
     }
     private func markDisconnected() {
         stateLock.lock()
@@ -138,6 +140,7 @@ final class ServiceEndpoint: NSObject, LidLidSleepServiceProtocol {
             do { try self.controller.end(owner: self.id) }
             catch { logger.error("Disconnect recovery pending: \(error.localizedDescription, privacy: .public)") }
             self.mirror.endMutation(active: self.controller.active, recoveryPending: self.controller.recoveryPending)
+            self.syncWatchdog()
         }
     }
     private func perform(_ reply: @escaping (Bool, String?) -> Void, operation: @escaping () throws -> Void) {
@@ -146,9 +149,11 @@ final class ServiceEndpoint: NSObject, LidLidSleepServiceProtocol {
             do {
                 try operation()
                 self.mirror.endMutation(active: self.controller.active, recoveryPending: self.controller.recoveryPending)
+                self.syncWatchdog()
                 reply(true, nil)
             } catch {
                 self.mirror.endMutation(active: self.controller.active, recoveryPending: self.controller.recoveryPending)
+                self.syncWatchdog()
                 logger.error("Service operation: \(error.localizedDescription, privacy: .public)")
                 reply(false, error.localizedDescription)
             }
@@ -168,8 +173,9 @@ final class Listener: NSObject, NSXPCListenerDelegate {
     let controller: SleepLease
     let power: PowerDriver
     let mirror: ServiceStateMirror
-    init(controller: SleepLease, power: PowerDriver, mirror: ServiceStateMirror) {
-        self.controller = controller; self.power = power; self.mirror = mirror
+    let syncWatchdog: () -> Void
+    init(controller: SleepLease, power: PowerDriver, mirror: ServiceStateMirror, syncWatchdog: @escaping () -> Void) {
+        self.controller = controller; self.power = power; self.mirror = mirror; self.syncWatchdog = syncWatchdog
     }
     func listener(_ listener: NSXPCListener, shouldAcceptNewConnection connection: NSXPCConnection) -> Bool {
         guard consoleUser(connection.effectiveUserIdentifier) else { return false }
@@ -180,7 +186,8 @@ final class Listener: NSObject, NSXPCListenerDelegate {
         connection.setCodeSigningRequirement(signature.connectionRequirement)
         let service = ServiceEndpoint(uid: connection.effectiveUserIdentifier,
                                       clientIdentifier: signature.identifier,
-                                      controller: controller, power: power, mirror: mirror)
+                                      controller: controller, power: power, mirror: mirror,
+                                      syncWatchdog: syncWatchdog)
         connection.exportedInterface = NSXPCInterface(with: LidLidSleepServiceProtocol.self)
         connection.exportedObject = service
         connection.invalidationHandler = { service.disconnected() }
@@ -211,14 +218,25 @@ do {
     do { try controller.recover() }
     catch { logger.fault("Startup restoration pending: \(error.localizedDescription, privacy: .public)") }
     mirror.update(active: controller.active, recoveryPending: controller.recoveryPending)
-    let delegate = Listener(controller: controller, power: power, mirror: mirror)
-    let listener = NSXPCListener(machServiceName: CompatibilityService.name)
-    listener.delegate = delegate
-    listener.resume()
     let timer = DispatchSource.makeTimerSource(queue: serviceQueue)
-    timer.schedule(deadline: .now(), repeating: 1)
+    var watchdogRunning = false
+    // Disarm the 1 Hz watchdog completely while idle so the daemon causes zero
+    // timer wakeups when no lease or pending recovery exists.
+    let syncWatchdog = {
+        let needed = controller.active || controller.recoveryPending
+        guard needed != watchdogRunning else { return }
+        watchdogRunning = needed
+        if needed {
+            timer.schedule(deadline: .now() + 1, repeating: 1, leeway: .milliseconds(100))
+        } else {
+            timer.schedule(deadline: .distantFuture)
+        }
+    }
     timer.setEventHandler {
-        guard controller.active || controller.recoveryPending else { return }
+        guard controller.active || controller.recoveryPending else {
+            syncWatchdog()
+            return
+        }
         let battery = batteryReading()
         var current: uid_t = 0
         _ = SCDynamicStoreCopyConsoleUser(nil, &current, nil)
@@ -228,8 +246,15 @@ do {
         do { try controller.tick(now: now(), lidClosed: power.bool("AppleClamshellState"), safe: safe) }
         catch { logger.error("Restoration retry pending: \(error.localizedDescription, privacy: .public)") }
         mirror.update(active: controller.active, recoveryPending: controller.recoveryPending)
+        syncWatchdog()
     }
+    timer.schedule(deadline: .distantFuture)
     timer.resume()
+    serviceQueue.sync { syncWatchdog() }
+    let delegate = Listener(controller: controller, power: power, mirror: mirror, syncWatchdog: syncWatchdog)
+    let listener = NSXPCListener(machServiceName: CompatibilityService.name)
+    listener.delegate = delegate
+    listener.resume()
     var signals: [DispatchSourceSignal] = []
     for code in [SIGTERM, SIGINT] {
         signal(code, SIG_IGN)
@@ -238,9 +263,11 @@ do {
             do {
                 try controller.pauseAndRestore()
                 mirror.update(active: controller.active, recoveryPending: controller.recoveryPending)
+                syncWatchdog()
                 exit(0)
             } catch {
                 mirror.update(active: controller.active, recoveryPending: controller.recoveryPending)
+                syncWatchdog()
                 logger.fault("Shutdown recovery retained on disk: \(error.localizedDescription, privacy: .public)")
                 exit(1)
             }
